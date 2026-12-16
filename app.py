@@ -3,7 +3,8 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import os
 import pandas as pd
 import pdfplumber
-from flask import Flask, request, render_template
+import tempfile
+from flask import Flask, request, render_template, jsonify
 from werkzeug.utils import secure_filename
 
 UPLOAD_FOLDER = 'uploads'
@@ -12,6 +13,7 @@ os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 
 app = Flask(__name__)
 app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
+app.json.sort_keys = False  # la API responde en el orden escrito
 
 def allowed_file(fn):
     return '.' in fn and fn.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
@@ -291,6 +293,75 @@ def leer_articulos(pdf):
     return datos, mapa, avisos
 
 
+class SinArticulos(ValueError):
+    def __init__(self, msg, pedido=None, mapa=None):
+        super().__init__(msg)
+        self.pedido, self.mapa = pedido, mapa
+
+
+def procesar_pdf(path):
+    """Lee el PDF y devuelve (df, pedido, mapa). df tiene codigo, cantidad, unidad,
+    precio (unitario) y precio_pdf (total de línea). Lo usan la web y la API."""
+    mapa, avisos = [], []
+    with pdfplumber.open(path) as pdf:
+        pedido = datos_pedido(pdf)
+        datos, mapa, avisos = leer_articulos(pdf)
+    pedido['avisos'] = avisos
+
+    total = len(datos)
+    if total == 0:
+        raise SinArticulos("No se hallaron códigos/cantidades en el PDF.", pedido, mapa)
+    # En los recibos el precio de cada línea es el TOTAL de la línea
+    # (13x ... $1,118,000.00); en pantalla se muestra el unitario.
+    # Solo si el Total del PDF cuadra con cantidad × precio, el PDF ya
+    # trae unitarios y se dejan tal cual.
+    total_pdf = leer_precio(pedido['total'])
+    vals = [(leer_precio(d['precio']), d['cantidad']) for d in datos]
+    ya_unitario = bool(total_pdf) and \
+        sum(v[0] for v, q in vals if v) != total_pdf[0] and \
+        sum(v[0] * q for v, q in vals if v) == total_pdf[0]
+    for d in datos:
+        d['precio_pdf'] = d['precio']
+        if not ya_unitario:
+            d['precio'] = precio_unitario(d['precio_pdf'], d['cantidad'])
+    df = pd.DataFrame(datos, columns=['codigo','cantidad','unidad','precio','precio_pdf'])
+    pedido['unidades_ext'] = int(df['cantidad'].sum())
+    # Verificación: suma de los precios extraídos frente al Total del PDF
+    leidos = [leer_precio(p) for p in df['precio_pdf']]
+    validos = [x for x in leidos if x]
+    if validos:
+        ref = leer_precio(pedido['total']) or validos[0]
+        suma = sum(x[0] for x in validos)
+        # Si PRECIO es unitario, el total del PDF es la suma de cantidad x precio
+        suma_cant = sum(x[0] * q for x, q in zip(leidos, df['cantidad']) if x)
+        total_pdf = leer_precio(pedido['total'])
+        if total_pdf and suma != total_pdf[0] and suma_cant == total_pdf[0]:
+            suma = suma_cant
+            pedido['suma_x_cant'] = True
+        pedido['suma'] = formatear_precio(suma, ref[1])
+        pedido['sin_precio'] = len(leidos) - len(validos)
+        if total_pdf:
+            pedido['cuadra'] = suma == total_pdf[0]
+    # Revisión: descuadres y avisos, para mostrarlos arriba
+    revision = []
+    if pedido.get('cuadra') is False:
+        dif = leer_precio(pedido['total'])[0] - leer_precio(pedido['suma'])[0]
+        fmt = leer_precio(pedido['total'])[1]
+        revision.append(f"La suma de precios ({pedido['suma']}) no coincide con el Total del PDF "
+                        f"({pedido['total']}): {'faltan' if dif > 0 else 'sobran'} "
+                        f"{formatear_precio(abs(dif), fmt)}.")
+    if pedido['articulos'] and int(pedido['articulos']) != total:
+        n = int(pedido['articulos']) - total
+        revision.append(f"El PDF indica {pedido['articulos']} artículos y se extrajeron {total}: "
+                        f"{'faltan' if n > 0 else 'sobran'} {abs(n)}.")
+    if pedido['unidades'] and int(pedido['unidades']) != pedido['unidades_ext']:
+        n = int(pedido['unidades']) - pedido['unidades_ext']
+        revision.append(f"El PDF indica {pedido['unidades']} unidades y se extrajeron "
+                        f"{pedido['unidades_ext']}: {'faltan' if n > 0 else 'sobran'} {abs(n)}.")
+    pedido['revision'] = revision + avisos
+    return df, pedido, mapa
+
+
 @app.route('/', methods=['GET','POST'])
 def index():
     resumen_html  = None
@@ -310,77 +381,23 @@ def index():
             f.save(path)
 
             try:
-                mapa, avisos = [], []
-                with pdfplumber.open(path) as pdf:
-                    pedido = datos_pedido(pdf)
-                    datos, mapa, avisos = leer_articulos(pdf)
-                pedido['avisos'] = avisos
+                df, pedido, mapa = procesar_pdf(path)
+                total = len(df)
+                # Texto plano para copiar (codigo \t vacío \t cantidad \t unidad \t vacío \t precio),
+                # sin titulos. En pantalla, el botón Copiar lo regenera desde la tabla (orden actual).
+                lines = []
+                for _, row in df.iterrows():
+                    lines.append(f"{row['codigo']}\t\t{row['cantidad']}\t{row['unidad']}\t\t{row['precio']}")
+                resumen_texto = '\n'.join(lines)
+                # Columnas vacías de separación: tras el código y entre UNIDAD y PRECIO
+                df = df.drop(columns=['precio_pdf'])
+                df.insert(1, '', '')
+                df.insert(4, ' ', '')
+                df.columns = ['codigo', '', 'cantidad', 'UNIDAD', '', 'PRECIO']
+                resumen_html = df.to_html(index=False, table_id='results-table')
 
-                total = len(datos)
-                if total == 0:
-                    error_msg = "No se hallaron códigos/cantidades en el PDF."
-                else:
-                    # En los recibos el precio de cada línea es el TOTAL de la línea
-                    # (13x ... $1,118,000.00); en pantalla se muestra el unitario.
-                    # Solo si el Total del PDF cuadra con cantidad × precio, el PDF ya
-                    # trae unitarios y se dejan tal cual.
-                    total_pdf = leer_precio(pedido['total'])
-                    vals = [(leer_precio(d['precio']), d['cantidad']) for d in datos]
-                    ya_unitario = bool(total_pdf) and \
-                        sum(v[0] for v, q in vals if v) != total_pdf[0] and \
-                        sum(v[0] * q for v, q in vals if v) == total_pdf[0]
-                    for d in datos:
-                        d['precio_pdf'] = d['precio']
-                        if not ya_unitario:
-                            d['precio'] = precio_unitario(d['precio_pdf'], d['cantidad'])
-                    df = pd.DataFrame(datos, columns=['codigo','cantidad','unidad','precio','precio_pdf'])
-                    pedido['unidades_ext'] = int(df['cantidad'].sum())
-                    # Verificación: suma de los precios extraídos frente al Total del PDF
-                    leidos = [leer_precio(p) for p in df['precio_pdf']]
-                    validos = [x for x in leidos if x]
-                    if validos:
-                        ref = leer_precio(pedido['total']) or validos[0]
-                        suma = sum(x[0] for x in validos)
-                        # Si PRECIO es unitario, el total del PDF es la suma de cantidad x precio
-                        suma_cant = sum(x[0] * q for x, q in zip(leidos, df['cantidad']) if x)
-                        total_pdf = leer_precio(pedido['total'])
-                        if total_pdf and suma != total_pdf[0] and suma_cant == total_pdf[0]:
-                            suma = suma_cant
-                            pedido['suma_x_cant'] = True
-                        pedido['suma'] = formatear_precio(suma, ref[1])
-                        pedido['sin_precio'] = len(leidos) - len(validos)
-                        if total_pdf:
-                            pedido['cuadra'] = suma == total_pdf[0]
-                    # Revisión: descuadres y avisos, para mostrarlos arriba
-                    revision = []
-                    if pedido.get('cuadra') is False:
-                        dif = leer_precio(pedido['total'])[0] - leer_precio(pedido['suma'])[0]
-                        fmt = leer_precio(pedido['total'])[1]
-                        revision.append(f"La suma de precios ({pedido['suma']}) no coincide con el Total del PDF "
-                                        f"({pedido['total']}): {'faltan' if dif > 0 else 'sobran'} "
-                                        f"{formatear_precio(abs(dif), fmt)}.")
-                    if pedido['articulos'] and int(pedido['articulos']) != total:
-                        n = int(pedido['articulos']) - total
-                        revision.append(f"El PDF indica {pedido['articulos']} artículos y se extrajeron {total}: "
-                                        f"{'faltan' if n > 0 else 'sobran'} {abs(n)}.")
-                    if pedido['unidades'] and int(pedido['unidades']) != pedido['unidades_ext']:
-                        n = int(pedido['unidades']) - pedido['unidades_ext']
-                        revision.append(f"El PDF indica {pedido['unidades']} unidades y se extrajeron "
-                                        f"{pedido['unidades_ext']}: {'faltan' if n > 0 else 'sobran'} {abs(n)}.")
-                    pedido['revision'] = revision + avisos
-                    # Texto plano para copiar (codigo \t vacío \t cantidad \t unidad \t vacío \t precio),
-                    # sin titulos. En pantalla, el botón Copiar lo regenera desde la tabla (orden actual).
-                    lines = []
-                    for _, row in df.iterrows():
-                        lines.append(f"{row['codigo']}\t\t{row['cantidad']}\t{row['unidad']}\t\t{row['precio']}")
-                    resumen_texto = '\n'.join(lines)
-                    # Columnas vacías de separación: tras el código y entre UNIDAD y PRECIO
-                    df = df.drop(columns=['precio_pdf'])
-                    df.insert(1, '', '')
-                    df.insert(4, ' ', '')
-                    df.columns = ['codigo', '', 'cantidad', 'UNIDAD', '', 'PRECIO']
-                    resumen_html = df.to_html(index=False, table_id='results-table')
-
+            except SinArticulos as e:
+                error_msg, pedido, mapa = str(e), e.pedido, e.mapa
             except Exception as e:
                 error_msg = f"Error al procesar el PDF: {e}"
 
@@ -393,6 +410,104 @@ def index():
         pedido=pedido,
         mapa=mapa
     )
+
+# --- API JSON (para otras apps, p. ej. el visor) ----------------------------
+# POST /api/extraer con el PDF en el campo "pdf" (multipart). Opcional: campo
+# "descuento" (porcentaje, 40 por defecto). Si la variable de entorno
+# EXTRACTOR_API_KEY existe, se exige la cabecera X-API-Key con ese valor.
+API_KEY = os.environ.get('EXTRACTOR_API_KEY', '')
+DESCUENTO_DEFECTO = Decimal(40)
+
+
+@app.after_request
+def _cors(resp):
+    if request.path.startswith('/api/'):
+        resp.headers['Access-Control-Allow-Origin'] = os.environ.get('EXTRACTOR_API_ORIGEN', '*')
+        resp.headers['Access-Control-Allow-Headers'] = 'Content-Type, X-API-Key'
+        resp.headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
+    return resp
+
+
+def _api_error(msg, code):
+    return jsonify({'ok': False, 'error': msg}), code
+
+
+def _valor(texto):
+    leido = leer_precio(texto)
+    return float(leido[0]) if leido else None
+
+
+@app.route('/api/salud')
+def api_salud():
+    return jsonify({'ok': True})
+
+
+@app.route('/api/extraer', methods=['POST', 'OPTIONS'])
+def api_extraer():
+    if request.method == 'OPTIONS':
+        return '', 204
+    if API_KEY and request.headers.get('X-API-Key') != API_KEY:
+        return _api_error('Clave de API inválida o ausente (cabecera X-API-Key).', 401)
+    f = request.files.get('pdf')
+    if not f or not allowed_file(f.filename):
+        return _api_error('Envía un PDF en el campo "pdf".', 400)
+    try:
+        desc = Decimal(str(request.form.get('descuento', DESCUENTO_DEFECTO)).replace(',', '.'))
+        if not 0 <= desc <= 100:
+            raise InvalidOperation
+    except InvalidOperation:
+        return _api_error('"descuento" debe ser un número entre 0 y 100.', 400)
+
+    fd, path = tempfile.mkstemp(suffix='.pdf', dir=app.config['UPLOAD_FOLDER'])
+    os.close(fd)
+    try:
+        f.save(path)
+        df, pedido, _ = procesar_pdf(path)
+    except SinArticulos as e:
+        return _api_error(str(e), 422)
+    except Exception as e:
+        return _api_error(f'Error al procesar el PDF: {e}', 500)
+    finally:
+        os.remove(path)
+
+    items = []
+    for _, row in df.iterrows():
+        unit = leer_precio(row['precio'])
+        con_desc = formatear_precio(unit[0] * (100 - desc) / 100, unit[1]) if unit else ''
+        items.append({
+            'codigo': row['codigo'],
+            'cantidad': int(row['cantidad']),
+            'unidad': row['unidad'],
+            'precio_unitario': row['precio'],
+            'precio_unitario_valor': float(unit[0]) if unit else None,
+            'precio_linea': row['precio_pdf'],
+            'precio_linea_valor': _valor(row['precio_pdf']),
+            'precio_descuento': con_desc,
+            'precio_descuento_valor': _valor(con_desc),
+        })
+    return jsonify({
+        'ok': True,
+        'pedido': {
+            'numero': pedido['pedido'],
+            'cliente': pedido['cliente'],
+            'fecha': pedido['fecha'],
+            'total': pedido['total'],
+            'total_valor': _valor(pedido['total']),
+        },
+        'descuento': float(desc),
+        'items': items,
+        'verificacion': {
+            'articulos_pdf': int(pedido['articulos']) if pedido['articulos'] else None,
+            'articulos_extraidos': len(items),
+            'unidades_pdf': int(pedido['unidades']) if pedido['unidades'] else None,
+            'unidades_extraidas': pedido['unidades_ext'],
+            'suma_precios': pedido.get('suma', ''),
+            'total_cuadra': pedido.get('cuadra'),
+            'sin_precio': pedido.get('sin_precio', 0),
+            'revision': pedido['revision'],
+        },
+    })
+
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5000)
