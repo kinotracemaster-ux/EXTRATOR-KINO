@@ -110,11 +110,76 @@ Formatos de precio aceptados: `$72,000.00`, `$1.000,50`, `3.200`, `$100`. El pre
 
 ---
 
-## 6. Estructura técnica
+## 6. API para otras apps (visor)
+
+El extractor también responde en JSON, para usarlo desde otra aplicación (por ejemplo el visor). Usa exactamente la misma lectura que la página web.
+
+**`GET /api/salud`** → `{"ok": true}` (comprobar que el servicio está activo).
+
+**`POST /api/extraer`** (multipart/form-data)
+
+| Campo | Obligatorio | Descripción |
+|---|---|---|
+| `pdf` | sí | El recibo en PDF. |
+| `descuento` | no | Porcentaje de descuento sobre el precio unitario (0 a 100, por defecto 40). |
+
+Respuesta (resumida):
+
+```json
+{
+  "ok": true,
+  "pedido": {"numero": "c-5865", "cliente": "…", "fecha": "…", "total": "$1,218,000.00", "total_valor": 1218000.0},
+  "descuento": 40.0,
+  "items": [
+    {"codigo": "A10", "cantidad": 13, "unidad": "UNIDAD",
+     "precio_unitario": "$86,000.00", "precio_unitario_valor": 86000.0,
+     "precio_linea": "$1,118,000.00", "precio_linea_valor": 1118000.0,
+     "precio_descuento": "$51,600.00", "precio_descuento_valor": 51600.0}
+  ],
+  "verificacion": {
+    "articulos_pdf": 2, "articulos_extraidos": 2,
+    "unidades_pdf": 15, "unidades_extraidas": 15,
+    "suma_precios": "$1,218,000.00", "total_cuadra": true,
+    "sin_precio": 0, "revision": []
+  }
+}
+```
+
+- Cada precio viene como texto (igual que en el PDF) y como número (`*_valor`).
+- `items` sigue el orden del PDF; para el orden de «Organizar listado», ordenar por `codigo` en orden natural.
+- `revision` trae los mismos avisos del recuadro «Revisión».
+- Errores: `{"ok": false, "error": "…"}` con código 400 (falta el PDF o descuento inválido), 401 (clave), 422 (sin artículos) o 500.
+
+**Seguridad (opcional, variables de entorno en el servidor):**
+- `EXTRACTOR_API_KEY`: si se define, cada llamada debe enviar la cabecera `X-API-Key` con ese valor.
+- `EXTRACTOR_API_ORIGEN`: dominio permitido por CORS (por defecto `*`, cualquiera).
+
+**Ejemplo desde el visor (JavaScript):**
+
+```js
+const fd = new FormData();
+fd.append('pdf', archivo);          // File del <input type="file">
+fd.append('descuento', '40');
+const r = await fetch('https://TU-EXTRACTOR/api/extraer', {
+  method: 'POST', body: fd,
+  headers: { 'X-API-Key': 'tu-clave' }   // solo si definiste EXTRACTOR_API_KEY
+});
+const datos = await r.json();
+```
+
+**Ejemplo con curl:**
+
+```
+curl -F pdf=@c-5865.pdf -F descuento=40 https://TU-EXTRACTOR/api/extraer
+```
+
+---
+
+## 7. Estructura técnica
 
 | Archivo | Función |
 |---|---|
-| `app.py` | Servidor Flask. `leer_articulos` (lectura continua, avisos, mapa), `datos_pedido` (pedido, cliente, fecha, totales), `leer_precio` / `formatear_precio` (formatos de precio). |
+| `app.py` | Servidor Flask. `procesar_pdf` (lógica común de la web y la API), `leer_articulos` (lectura continua, avisos, mapa), `datos_pedido` (pedido, cliente, fecha, totales), `leer_precio` / `formatear_precio` (formatos de precio). |
 | `templates/index.html` | Página: carga del PDF, Revisión, Datos del pedido, Mapa, tabla y controles. |
 | `static/js/main.js` | Organizar, copiar, mostrar/ocultar PRECIO, columna de descuento. |
 | `static/css/style.css` | Estilos. |
